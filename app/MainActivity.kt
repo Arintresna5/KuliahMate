@@ -9,6 +9,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.View
 import android.view.Gravity
 import android.widget.*
 import org.json.JSONArray
@@ -42,6 +45,9 @@ class MainActivity : Activity() {
     private lateinit var navTasks: TextView
 
     private var page = "home"
+    private lateinit var navStats: TextView
+    private var query = ""
+    private var filter = 0
 
     private val blue = Color.rgb(43, 99, 198)
     private val navy = Color.rgb(28, 43, 67)
@@ -59,9 +65,8 @@ class MainActivity : Activity() {
         createNotificationChannel()
         askNotificationPermission()
 
-        tasks.filter { !it.done }.forEach { item ->
-            scheduleReminder(item)
-        }
+        tasks.forEach { scheduleReminder(it, true) }
+        classes.forEach { Reminders.scheduleClass(this, it) }
 
         buildScreen()
         showPage("home")
@@ -150,6 +155,8 @@ class MainActivity : Activity() {
             showPage("tasks")
         }
 
+        navStats = navItem("◔", "Statistik") { showPage("stats") }
+
         bottom.addView(
             navHome,
             LinearLayout.LayoutParams(0, dp(58), 1f)
@@ -164,6 +171,8 @@ class MainActivity : Activity() {
             navTasks,
             LinearLayout.LayoutParams(0, dp(58), 1f)
         )
+
+        bottom.addView(navStats, LinearLayout.LayoutParams(0, dp(58), 1f))
 
         root.addView(header)
 
@@ -222,17 +231,19 @@ class MainActivity : Activity() {
     }
 
     private fun updateNavigation() {
-        listOf(navHome, navClasses, navTasks).forEach { item ->
+        listOf(navHome, navClasses, navTasks, navStats).forEach { item ->
 
             val selected = when (item.tag as String) {
                 "Beranda" -> page == "home"
                 "Jadwal" -> page == "classes"
+                "Statistik" -> page == "stats"
                 else -> page == "tasks"
             }
 
             item.text = when (item.tag as String) {
                 "Beranda" -> "⌂\nBeranda"
                 "Jadwal" -> "▦\nJadwal"
+                "Statistik" -> "◔\nStatistik"
                 else -> "☷\nTugas"
             }
 
@@ -259,6 +270,7 @@ class MainActivity : Activity() {
         when (which) {
             "classes" -> showClasses()
             "tasks" -> showTasks()
+            "stats" -> showStats()
             else -> showHome()
         }
     }
@@ -368,7 +380,9 @@ class MainActivity : Activity() {
                                     "${item.start} – ${item.end}\n" +
                                     item.room
                         )
-                        .setPositiveButton("Hapus jadwal") { _, _ ->
+                        .setPositiveButton("Edit") { _, _ -> showClassDialog(item) }
+                        .setNeutralButton("Hapus jadwal") { _, _ ->
+                            Reminders.cancelClass(this, item.id)
                             classes.removeAll { it.id == item.id }
                             saveData()
                             showPage("classes")
@@ -385,109 +399,101 @@ class MainActivity : Activity() {
     }
 
     private fun showTasks() {
-        addHeading(
-            "Daftar Tugas",
-            "Catat tugas dan pantau deadline-nya."
-        )
-
-        val pending = tasks
-            .filter { !it.done }
-            .sortedBy { it.deadline }
-
-        val completed = tasks
-            .filter { it.done }
-            .sortedBy { it.deadline }
-
-        sectionTitle("Belum selesai", "${pending.size} tugas")
-
-        if (pending.isEmpty()) {
-            emptyCard(
-                "🎉",
-                "Tidak ada tugas tertunda",
-                "Kamu sedang tidak memiliki tugas yang belum selesai."
-            )
+        addHeading("Daftar Tugas", "Catat tugas dan pantau deadline-nya.")
+        val search = input("Cari tugas atau mata kuliah").apply { setText(query) }
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Semua", "Belum selesai", "Sudah selesai", "Terlambat"))
+            setSelection(filter)
         }
+        content.addView(search)
+        content.addView(spinner)
+        val outer = content
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        outer.addView(list)
 
-        pending.forEach { item ->
-            val date = formatDate(item.deadline)
-            val late = item.deadline < System.currentTimeMillis()
-
-            infoCard(
-                "📝",
-                item.title,
-                item.course,
-                "Deadline: $date",
-                if (late) "Terlambat" else "Belum selesai"
-            ) {
-                taskOptions(item)
-            }
-        }
-
-        sectionTitle("Sudah selesai", "${completed.size} tugas")
-
-        if (completed.isEmpty()) {
-            emptyCard(
-                "✓",
-                "Belum ada tugas selesai",
-                "Tugas yang sudah kamu selesaikan akan muncul di sini."
-            )
-        } else {
-            completed.forEach { item ->
-                infoCard(
-                    "✅",
-                    item.title,
-                    item.course,
-                    "Deadline: ${formatDate(item.deadline)}",
-                    "Selesai"
-                ) {
-                    taskOptions(item)
+        fun render() {
+            list.removeAllViews()
+            content = list
+            val now = System.currentTimeMillis()
+            val found = tasks.filter {
+                Logic.matches(it.title, it.course, it.done, it.deadline, query, filter, now)
+            }.sortedBy { it.deadline }
+            listOf(false to "Belum selesai", true to "Sudah selesai").forEach { (done, name) ->
+                val group = found.filter { it.done == done }
+                sectionTitle(name, "${group.size} tugas")
+                if (group.isEmpty()) emptyCard("✓", "Tidak ada tugas", "Tidak ada data di bagian ini.")
+                group.forEach { item ->
+                    val badge = if (done) "Selesai" else if (item.deadline < now) "Terlambat" else "Belum selesai"
+                    val box = CheckBox(this).apply {
+                        isChecked = item.done
+                        contentDescription = "Tandai selesai"
+                        setOnClickListener { toggleDone(item) }
+                    }
+                    infoCard("", item.title, item.course, "Deadline: ${formatDate(item.deadline)}",
+                        badge, box) { taskOptions(item) }
                 }
             }
+            content = outer
         }
 
-        primaryButton("+ Tambah Tugas") {
-            showTaskDialog()
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: Editable?) { query = e.toString(); render() }
+        })
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { filter = pos; render() }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
         }
+        render()
+        primaryButton("+ Tambah Tugas") { showTaskDialog() }
+    }
+
+    private fun toggleDone(item: TaskItem) {
+        val i = tasks.indexOfFirst { it.id == item.id }
+        if (i < 0) return
+        val updated = item.copy(done = !item.done)
+        tasks[i] = updated
+        if (updated.done) cancelReminder(item.id) else scheduleReminder(updated)
+        saveData()
+        showPage("tasks")
     }
 
     private fun taskOptions(item: TaskItem) {
-        val options = arrayOf(
-            if (item.done)
-                "Tandai belum selesai"
-            else
-                "Tandai selesai",
-            "Hapus tugas"
-        )
-
+        val options = arrayOf(if (item.done) "Tandai belum selesai" else "Tandai selesai",
+            "Edit tugas", "Hapus tugas")
         AlertDialog.Builder(this)
             .setTitle(item.title)
             .setItems(options) { _, choice ->
-
-                if (choice == 0) {
-                    val index = tasks.indexOfFirst {
-                        it.id == item.id
+                when (choice) {
+                    0 -> toggleDone(item)
+                    1 -> showTaskDialog(item)
+                    else -> {
+                        tasks.removeAll { it.id == item.id }
+                        cancelReminder(item.id)
+                        saveData()
+                        showPage("tasks")
                     }
-
-                    if (index >= 0) {
-                        val updated = item.copy(done = !item.done)
-                        tasks[index] = updated
-
-                        if (updated.done) {
-                            cancelReminder(item.id)
-                        } else {
-                            scheduleReminder(updated)
-                        }
-                    }
-                } else {
-                    tasks.removeAll { it.id == item.id }
-                    cancelReminder(item.id)
                 }
-
-                saveData()
-                showPage("tasks")
             }
             .setNegativeButton("Batal", null)
             .show()
+    }
+
+    private fun showStats() {
+        addHeading("Statistik", "Penyelesaian tugasmu.")
+        val done = tasks.count { it.done }
+        val pct = Logic.percent(done, tasks.size)
+        val late = tasks.count { !it.done && it.deadline < System.currentTimeMillis() }
+        infoCard("📊", "$pct% selesai", "$done dari ${tasks.size} tugas",
+            "Belum: ${tasks.size - done} • Terlambat: $late", null)
+        content.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { progress = pct })
+        sectionTitle("Per mata kuliah", "")
+        tasks.groupBy { it.course }.forEach { (course, l) ->
+            val d = l.count { it.done }
+            infoCard("📘", course, "$d dari ${l.size} selesai", "${Logic.percent(d, l.size)}%", null)
+        }
     }
 
     private fun addHeading(title: String, subtitle: String) {
@@ -527,6 +533,7 @@ class MainActivity : Activity() {
         line1: String,
         line2: String,
         badge: String?,
+        leading: View? = null,
         action: (() -> Unit)? = null
     ) {
         val card = LinearLayout(this).apply {
@@ -549,7 +556,7 @@ class MainActivity : Activity() {
         }
 
         card.addView(
-            iconView,
+            leading ?: iconView,
             LinearLayout.LayoutParams(dp(46), dp(46)).apply {
                 marginEnd = dp(12)
             }
@@ -743,7 +750,7 @@ class MainActivity : Activity() {
         setSingleLine(true)
     }
 
-    private fun showClassDialog() {
+    private fun showClassDialog(old: ClassItem? = null) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(8), dp(22), 0)
@@ -760,8 +767,14 @@ class MainActivity : Activity() {
             )
         }
 
-        val start = input("Jam mulai (contoh 08:00)")
-        val end = input("Jam selesai (contoh 09:40)")
+        val start = timeInput("Jam mulai")
+        val end = timeInput("Jam selesai")
+        old?.let {
+            subject.setText(it.subject)
+            room.setText(if (it.room == "Ruangan belum diisi") "" else it.room)
+            day.setSelection(days.indexOf(it.day).coerceAtLeast(0))
+            start.setText(it.start); end.setText(it.end)
+        }
 
         box.addView(subject)
         box.addView(day)
@@ -770,7 +783,7 @@ class MainActivity : Activity() {
         box.addView(room)
 
         AlertDialog.Builder(this)
-            .setTitle("Tambah Jadwal Kuliah")
+            .setTitle(if (old == null) "Tambah Jadwal Kuliah" else "Edit Jadwal Kuliah")
             .setView(box)
             .setPositiveButton("Simpan") { _, _ ->
 
@@ -780,30 +793,33 @@ class MainActivity : Activity() {
 
                 if (name.isEmpty() || st.isEmpty() || en.isEmpty()) {
                     toast("Nama mata kuliah dan jam wajib diisi.")
+                } else if (en <= st) {
+                    toast("Jam selesai harus setelah jam mulai.")
                 } else {
-                    classes.add(
-                        ClassItem(
-                            System.currentTimeMillis(),
-                            name,
-                            day.selectedItem.toString(),
-                            st,
-                            en,
-                            room.text.toString().ifBlank {
-                                "Ruangan belum diisi"
-                            }
-                        )
+                    val saved = ClassItem(
+                        old?.id ?: System.currentTimeMillis(),
+                        name,
+                        day.selectedItem.toString(),
+                        st,
+                        en,
+                        room.text.toString().ifBlank {
+                            "Ruangan belum diisi"
+                        }
                     )
+                    classes.removeAll { it.id == saved.id }
+                    classes.add(saved)
+                    Reminders.scheduleClass(this, saved)
 
                     saveData()
                     showPage("classes")
-                    toast("Jadwal berhasil disimpan.")
+                    toast(if (old == null) "Jadwal berhasil disimpan." else "Jadwal berhasil diperbarui.")
                 }
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun showTaskDialog() {
+    private fun showTaskDialog(old: TaskItem? = null) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(8), dp(22), 0)
@@ -823,6 +839,11 @@ class MainActivity : Activity() {
             set(Calendar.HOUR_OF_DAY, 23)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
+        }
+
+        old?.let {
+            title.setText(it.title); course.setText(it.course); desc.setText(it.description)
+            deadline.timeInMillis = it.deadline
         }
 
         val dateLabel = label("", 14f, navy).apply {
@@ -879,7 +900,7 @@ class MainActivity : Activity() {
         box.addView(choose)
 
         AlertDialog.Builder(this)
-            .setTitle("Tambah Tugas")
+            .setTitle(if (old == null) "Tambah Tugas" else "Edit Tugas")
             .setView(box)
             .setPositiveButton("Simpan") { _, _ ->
 
@@ -891,24 +912,36 @@ class MainActivity : Activity() {
                 } else {
 
                     val item = TaskItem(
-                        System.currentTimeMillis(),
+                        old?.id ?: System.currentTimeMillis(),
                         name,
                         subject,
                         desc.text.toString().trim(),
                         deadline.timeInMillis,
-                        false
+                        old?.done ?: false
                     )
 
+                    if (old != null) cancelReminder(old.id)
+                    tasks.removeAll { it.id == item.id }
                     tasks.add(item)
                     saveData()
                     scheduleReminder(item)
                     showPage("tasks")
 
-                    toast("Tugas berhasil disimpan.")
+                    toast(if (old == null) "Tugas berhasil disimpan." else "Tugas berhasil diperbarui.")
                 }
             }
             .setNegativeButton("Batal", null)
             .show()
+    }
+
+    private fun timeInput(hintText: String) = input(hintText).apply {
+        isFocusable = false
+        setOnClickListener {
+            val p = text.toString().split(":").mapNotNull { it.toIntOrNull() }
+            TimePickerDialog(this@MainActivity, { _, h, m ->
+                setText(String.format(Locale.US, "%02d:%02d", h, m))
+            }, p.getOrElse(0) { 8 }, p.getOrElse(1) { 0 }, true).show()
+        }
     }
 
     private fun todayName(): String {
@@ -1062,13 +1095,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun scheduleReminder(item: TaskItem) {
+    private fun scheduleReminder(item: TaskItem, silent: Boolean = false) {
         if (item.done) return
 
         val trigger = item.deadline - 60 * 60 * 1000L
 
         if (trigger <= System.currentTimeMillis()) {
-            toast("Pengingat tidak dijadwalkan karena waktu pengingat sudah lewat.")
+            if (!silent) toast("Pengingat tidak dijadwalkan karena waktu pengingat sudah lewat.")
             return
         }
 
@@ -1093,7 +1126,7 @@ class MainActivity : Activity() {
             pending
         )
 
-        toast("Pengingat berhasil dijadwalkan.")
+        if (!silent) toast("Pengingat berhasil dijadwalkan.")
     }
 
     private fun cancelReminder(id: Long) {
